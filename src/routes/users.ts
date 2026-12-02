@@ -153,7 +153,20 @@ export async function userRoutes(app: FastifyInstance) {
     );
     const ativos = rows[0].n;
     const limite = config.antispam.maxActiveBoatsPerUser;
-    return reply.send({ ativos, limite, podeLancar: ativos < limite });
+
+    // Já lançou ALGUM barco, em qualquer situação — no mar, de volta ou
+    // recolhido pela moderação. É a chave que destrava o menu do app: até o
+    // primeiro barco, a pessoa só navega pelo Píer (desde 02/12/2026). Conta
+    // qualquer status de propósito: um barco que voltou para casa continua
+    // sendo prova de que a pessoa já fez a travessia, e travar de novo quem já
+    // usou o app seria castigo sem motivo.
+    const { rows: alg } = await pool.query(
+      `SELECT EXISTS (SELECT 1 FROM boats WHERE creator_user_id = $1) AS sim`,
+      [userId],
+    );
+    const lancouAlgum = !!alg[0].sim;
+
+    return reply.send({ ativos, limite, podeLancar: ativos < limite, lancouAlgum });
   });
 
   // ── Conquistas pendentes de comemoração ────────────────────────────────────
