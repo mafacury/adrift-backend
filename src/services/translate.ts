@@ -201,16 +201,125 @@ export async function traduzirMensagens(
       continue;
     }
 
-    // grava no dicionário para quem vier depois
-    for (const t of novas) {
-      await pool.query(
-        `INSERT INTO message_translations (content_hash, lang, translated, source_lang)
-         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
-        [hash(t.original), lang, t.texto, t.origem],
-      );
-    }
+    await guardar(novas, lang);
     saida.push(...novas);
   }
 
   return saida;
+}
+
+/** Grava no dicionário para quem vier depois. */
+async function guardar(novas: Traducao[], lang: string): Promise<void> {
+  for (const t of novas) {
+    await pool.query(
+      `INSERT INTO message_translations (content_hash, lang, translated, source_lang)
+       VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+      [hash(t.original), lang, t.texto, t.origem],
+    );
+  }
+}
+
+// ── Tradução para o painel de Moderação ──────────────────────────────────────
+//
+// Pedido de 21/12/2026: na Moderação, toda mensagem escrita por humano aparece
+// com o original E a tradução para o português, porque quem modera é
+// brasileiro e a moderação dessas mensagens passou a ser obrigatória.
+//
+// O caminho principal continua sendo a IA (traduzirMensagens, acima). Mas
+// desde 23/09/2026 a conta da Anthropic está sem crédito, e a pedido dele a
+// moderação não pode ficar cega esperando a recarga. Então, para o que a IA
+// não devolveu, há duas redes gratuitas, nesta ordem:
+//
+//   1. Google — o endereço que a extensão de tradução do Chrome usa. Não é um
+//      serviço com contrato: pode mudar ou recusar sem aviso. O endereço mais
+//      conhecido (translate.googleapis.com) já respondia "Sorry..." a robô no
+//      dia em que isto foi escrito; este respondia.
+//   2. MyMemory — API pública e documentada, sem chave, até ~5 mil caracteres
+//      por dia por endereço. Com uma mensagem humana por semana, sobra.
+//
+// O que qualquer um traduzir vai para o mesmo dicionário (message_translations)
+// e não é pedido de novo — nem aqui, nem pelo botão "Traduzir" do app.
+//
+// Aviso honesto: nas duas redes o texto da mensagem sai para um serviço de
+// fora, como já sai para a Anthropic no caminho principal.
+
+const IDIOMA_EM_PT = new Intl.DisplayNames(['pt-BR'], { type: 'language' });
+
+/** "en" → "inglês". Código desconhecido vira o próprio código. */
+function nomeDoIdioma(codigo: string): string {
+  const c = (codigo || '').trim();
+  if (!c || c === 'auto' || c === 'und') return 'desconhecido';
+  try { return IDIOMA_EM_PT.of(c) ?? c; } catch { return c; }
+}
+
+const PRAZO_MS = 8000;
+
+async function viaGoogle(texto: string): Promise<{ texto: string; origem: string } | null> {
+  const url = 'https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=pt&q='
+    + encodeURIComponent(texto);
+  const r = await fetch(url, { signal: AbortSignal.timeout(PRAZO_MS) });
+  if (!r.ok) return null;
+  // Formato: [["tradução","en"]] — ou, em versões antigas, ["tradução"].
+  const d: any = await r.json();
+  const item = Array.isArray(d) ? d[0] : null;
+  const traduzido = Array.isArray(item) ? item[0] : item;
+  if (typeof traduzido !== 'string' || !traduzido.trim()) return null;
+  const origem = Array.isArray(item) && typeof item[1] === 'string' ? item[1] : '';
+  return { texto: traduzido, origem: nomeDoIdioma(origem) };
+}
+
+async function viaMyMemory(texto: string): Promise<{ texto: string; origem: string } | null> {
+  // A API recusa textos acima de 500 bytes; as mensagens humanas têm em média
+  // 41 caracteres e a maior tinha 493 em 21/12/2026.
+  const url = 'https://api.mymemory.translated.net/get?langpair=autodetect%7Cpt-BR&q='
+    + encodeURIComponent(texto.slice(0, 480));
+  const r = await fetch(url, { signal: AbortSignal.timeout(PRAZO_MS) });
+  if (!r.ok) return null;
+  const d: any = await r.json();
+  const traduzido = d?.responseData?.translatedText;
+  if (d?.responseStatus !== 200 || typeof traduzido !== 'string' || !traduzido.trim()) return null;
+  // Quando a cota acaba, a API devolve o AVISO no lugar da tradução.
+  if (/MYMEMORY WARNING/i.test(traduzido)) return null;
+  return { texto: traduzido, origem: nomeDoIdioma(d?.responseData?.detectedLanguage ?? '') };
+}
+
+/** Uma mensagem pelas redes gratuitas. Nunca lança: falhou, devolve null. */
+async function traduzirDeGraca(texto: string): Promise<Traducao | null> {
+  for (const [nome, via] of [['google', viaGoogle], ['mymemory', viaMyMemory]] as const) {
+    try {
+      const t = await via(texto);
+      if (t) return { original: texto, ...t };
+    } catch (err) {
+      console.error(`[traduzir] ${nome} falhou`, (err as Error)?.message ?? err);
+    }
+  }
+  return null;
+}
+
+/**
+ * Traduz para o português o que o painel de Moderação mostra.
+ *
+ * Diferente de `traduzirMensagens`, aqui TODA mensagem volta traduzida — mesmo
+ * a marcada como escrita em português, porque o `lang` gravado é o idioma do
+ * aparelho de quem escreveu, não o da frase (54 das 97 mensagens humanas nem o
+ * têm). Se já estava em português, a tradução volta igual e o painel diz isso.
+ */
+export async function traduzirParaPainel(textos: string[]): Promise<Traducao[]> {
+  const unicos = [...new Set(textos.map((t) => t ?? '').filter((t) => t.trim()))];
+  if (unicos.length === 0) return [];
+
+  // Primeiro a IA e o dicionário. Sem `lang`, nada é pulado por idioma.
+  const saida = await traduzirMensagens(unicos.map((texto) => ({ texto })), 'pt');
+  const feitas = new Set(saida.map((t) => t.original));
+
+  // O que faltou, pelas redes gratuitas — uma de cada vez, para não parecer
+  // enxurrada a serviços que não têm contrato conosco.
+  const novas: Traducao[] = [];
+  for (const texto of unicos) {
+    if (feitas.has(texto)) continue;
+    const t = await traduzirDeGraca(texto);
+    if (t) novas.push(t);
+  }
+  await guardar(novas, 'pt');
+  return [...saida, ...novas];
 }
