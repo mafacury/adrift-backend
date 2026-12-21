@@ -6,6 +6,7 @@ import { limparCacheDeAjustes } from '../services/ajustes.js';
 import { STAGE_CASE_SQL } from '../services/progress.js';
 import { novidadesDe, mandarDiario } from '../services/diario.js';
 import { avaliarRisco } from '../services/risco.js';
+import { traduzirParaPainel } from '../services/translate.js';
 
 // Middleware shared by all admin routes
 async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
@@ -34,6 +35,22 @@ function padraoDeBusca(q: string | undefined): string | null {
  * primeiro; o painel avisa quando o teto foi atingido.
  */
 const TETO_DO_FILTRO_DE_RISCO = 30000;
+
+/**
+ * Mensagem de HUMANO esperando o veredito do administrador (21/12/2026).
+ *
+ * Pedido dele: tudo que uma pessoa escreve passa por moderação obrigatória
+ * "por enquanto" — enquanto a IA está sem crédito e a moderação automática é
+ * só a lista de palavras. O barco não espera: segue viagem na hora, e a
+ * revisão é depois (decisão dele). Ver a migração 044.
+ *
+ * Fora da fila: bots, e o que o próprio administrador escreveu (aprovar a
+ * própria mensagem seria trabalho inventado).
+ *
+ * Usa os apelidos `bm` (boat_messages) e `u` (o autor).
+ */
+const E_HUMANO = `(u.oauth_provider IS DISTINCT FROM 'bot')`;
+const A_MODERAR = `(${E_HUMANO} AND bm.revisada_em IS NULL AND u.role IS DISTINCT FROM 'admin')`;
 
 export async function adminRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAdmin);
@@ -103,6 +120,9 @@ export async function adminRoutes(app: FastifyInstance) {
    *   recolhidos  — o robô arquivou algo desde a última vez que você abriu a
    *                 tela de Moderação. Não é fila de trabalho: é conferir se
    *                 ele acertou, que é exatamente o que faltou naquele dia.
+   *   humanas     — mensagem escrita por uma pessoa e ainda sem o seu Aprovar
+   *                 ou Excluir (21/12/2026). Passa na régua: eram 4 em 30
+   *                 dias. Só o veredito apaga; abrir a tela não.
    *
    * Barco de vitrine fica de fora: ele é cenário, e nunca foi julgado.
    */
@@ -117,11 +137,14 @@ export async function adminRoutes(app: FastifyInstance) {
            WHERE b.archive_reason = 'moderado'
              AND b.archived_at > COALESCE(
                    (SELECT moderacao_vista_em FROM users WHERE id = $1),
-                   '-infinity'::timestamptz))                          AS recolhidos`,
+                   '-infinity'::timestamptz))                          AS recolhidos,
+         (SELECT COUNT(*)::int FROM boat_messages bm
+            JOIN users u ON u.id = bm.user_id
+           WHERE ${A_MODERAR})                                         AS humanas`,
       [adminId],
     );
     const r = rows[0];
-    return reply.send({ ...r, total: r.parados + r.denuncias + r.recolhidos });
+    return reply.send({ ...r, total: r.parados + r.denuncias + r.recolhidos + r.humanas });
   });
 
   // ── POST /admin/moderacao/vista ────────────────────────────────────────────
@@ -481,6 +504,7 @@ export async function adminRoutes(app: FastifyInstance) {
         `SELECT
            b.id, b.status, b.stage, b.unique_countries, b.created_at, b.last_hop_at,
            u.email AS creator_email,
+           (u.oauth_provider IS DISTINCT FROM 'bot') AS e_humano,
            (SELECT COUNT(*)::int FROM boat_messages WHERE boat_id = b.id) AS message_count,
            (SELECT COUNT(*)::int FROM boat_hops    WHERE boat_id = b.id) AS hop_count,
            LEFT(
@@ -561,8 +585,13 @@ export async function adminRoutes(app: FastifyInstance) {
   // `q`     — Busca: texto da mensagem, e-mail do autor ou código do barco.
   // `risco` — só as de nota N ou mais (1 a 5, ver services/risco.ts).
   //
-  // Toda mensagem volta com `risco` (a nota) e `sinais` (o que a acendeu).
-  app.get<{ Querystring: { page?: string; limit?: string; q?: string; risco?: string } }>(
+  // `quem`  — 'humanos' (só o que uma pessoa escreveu) ou 'pendentes' (humanas
+  //           ainda sem veredito — a fila da moderação obrigatória).
+  //
+  // Toda mensagem volta com `risco` (a nota) e `sinais` (o que a acendeu), e
+  // com `e_humano`, `a_moderar` e `revisao` para o painel destacá-la.
+  // `pendentes` é o tamanho da fila, para o rótulo da aba.
+  app.get<{ Querystring: { page?: string; limit?: string; q?: string; risco?: string; quem?: string } }>(
     '/admin/messages',
     async (req, reply) => {
       const page   = Math.max(1, parseInt(req.query.page  ?? '1', 10));
@@ -570,14 +599,27 @@ export async function adminRoutes(app: FastifyInstance) {
       const offset = (page - 1) * limit;
       const q      = padraoDeBusca(req.query.q);
       const minimo = Math.min(5, Math.max(1, parseInt(req.query.risco ?? '1', 10) || 1));
+      // lista fechada: nada do que vem na URL entra no SQL
+      const QUEM = req.query.quem === 'pendentes' ? ` AND ${A_MODERAR}`
+                 : req.query.quem === 'humanos'   ? ` AND ${E_HUMANO}`
+                 : '';
 
-      const ONDE = `($1::text IS NULL OR bm.content ILIKE $1 OR u.email ILIKE $1 OR b.id::text ILIKE $1)`;
+      const { rows: fila } = await pool.query(
+        `SELECT COUNT(*)::int AS n FROM boat_messages bm
+           JOIN users u ON u.id = bm.user_id WHERE ${A_MODERAR}`,
+      );
+      const pendentes = fila[0].n;
+
+      const ONDE = `($1::text IS NULL OR bm.content ILIKE $1 OR u.email ILIKE $1 OR b.id::text ILIKE $1)${QUEM}`;
       const SELECT = `
         SELECT
            bm.id, bm.content, bm.country_code, bm.created_at,
            b.id AS boat_id, b.stage,
            u.email AS author_email,
-           (SELECT COUNT(*)::int FROM reports WHERE message_id = bm.id) AS report_count
+           (SELECT COUNT(*)::int FROM reports WHERE message_id = bm.id) AS report_count,
+           ${E_HUMANO}  AS e_humano,
+           ${A_MODERAR} AS a_moderar,
+           bm.revisao, bm.revisada_em
          FROM boat_messages bm
          JOIN boats b ON b.id = bm.boat_id
          JOIN users u ON u.id = bm.user_id
@@ -599,7 +641,7 @@ export async function adminRoutes(app: FastifyInstance) {
             WHERE ${ONDE}`,
           [q],
         );
-        return reply.send({ messages: rows.map(comNota), total: cnt[0].total, page, limit });
+        return reply.send({ messages: rows.map(comNota), total: cnt[0].total, page, limit, pendentes });
       }
 
       // Com filtro: a nota não existe no banco, então lê só id e texto das
@@ -628,10 +670,46 @@ export async function adminRoutes(app: FastifyInstance) {
       return reply.send({
         messages: rows.map(comNota),
         total: ids.length,
-        page, limit,
+        page, limit, pendentes,
         lidas: textos.length,
         teto: textos.length >= TETO_DO_FILTRO_DE_RISCO,
       });
+    },
+  );
+
+  // ── POST /admin/messages/:id/aprovar ───────────────────────────────────────
+  // O "Aprovar" da moderação obrigatória: tira a mensagem humana da fila. Ela
+  // já estava navegando — aprovar não muda nada para quem lê, só registra que
+  // alguém leu. O outro veredito é o DELETE abaixo.
+  app.post<{ Params: { id: string } }>(
+    '/admin/messages/:id/aprovar',
+    async (req, reply) => {
+      const { rowCount } = await pool.query(
+        `UPDATE boat_messages SET revisada_em = NOW(), revisao = 'aprovada' WHERE id = $1`,
+        [req.params.id],
+      );
+      if (!rowCount) return reply.code(404).send({ error: 'mensagem não encontrada' });
+      return reply.send({ status: 'ok' });
+    },
+  );
+
+  // ── POST /admin/traduzir ───────────────────────────────────────────────────
+  // O original e a tradução para o português, lado a lado, em tudo que um
+  // humano escreveu (21/12/2026). O painel manda os textos que está mostrando;
+  // a IA traduz quando há crédito, e senão as redes gratuitas de
+  // services/translate.ts. O que já foi traduzido uma vez sai do dicionário.
+  app.post<{ Body: { textos?: unknown } }>(
+    '/admin/traduzir',
+    async (req, reply) => {
+      const brutos = Array.isArray(req.body?.textos) ? req.body.textos : [];
+      // Teto de uma página cheia. Só admin chega aqui, mas um pedido errado
+      // não deve virar uma conta grande.
+      const textos = brutos
+        .filter((t): t is string => typeof t === 'string')
+        .map((t) => t.slice(0, 2000))
+        .slice(0, 60);
+      const traducoes = await traduzirParaPainel(textos);
+      return reply.send({ traducoes });
     },
   );
 
@@ -663,6 +741,7 @@ export async function adminRoutes(app: FastifyInstance) {
            bm.id AS message_id, bm.content AS message_content, bm.country_code,
            ru.email AS reporter_email,
            mu.email AS author_email,
+           (mu.oauth_provider IS DISTINCT FROM 'bot') AS e_humano,
            b.id AS boat_id, b.stage
          FROM reports r
          JOIN boat_messages bm ON bm.id = r.message_id
