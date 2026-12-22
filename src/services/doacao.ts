@@ -7,7 +7,7 @@
  *
  * VAZIO = o café não aparece. É o estado seguro.
  */
-export const LINK_DOACAO = '';
+export const LINK_DOACAO = 'https://www.paypal.com/donate/?hosted_button_id=TQSWNUVT9XDL8';
 
 export function temDoacao(): boolean {
   return /^https:\/\/\S+$/.test(LINK_DOACAO);
