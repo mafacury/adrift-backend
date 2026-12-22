@@ -39,6 +39,7 @@ import { GIFTS } from '../services/gifts.js';
 import { assinaturaDoDiario, paginaDeSaida } from '../services/diario.js';
 import { idiomaSuportado } from '../services/i18n.js';
 import { semBloqueioEntre } from '../services/bloqueio.js';
+import { LINK_DOACAO, temDoacao } from '../services/doacao.js';
 
 const APP_URL = process.env.APP_URL ?? 'https://adriftapp.fun';
 
@@ -427,6 +428,12 @@ ${d.imagem ? `<meta property="og:image:width" content="1200">
       <p style="margin:14px 0 0;font-size:12px;color:rgba(243,237,224,.5)">
         Adrift — barcos que levam mensagens de estranho em estranho pelo mundo.
       </p>
+      ${temDoacao() ? `
+      <p style="margin:18px 0 0;font-size:13px;line-height:20px;color:rgba(243,237,224,.72)">
+        ☕ O Adrift não tem anúncio e vive só de doações.
+        <a href="${LINK_DOACAO}" target="_blank" rel="noopener"
+           style="color:#E8B04B;font-weight:600">Me paga um café?</a>
+      </p>` : ''}
     </div>
 
   </div>

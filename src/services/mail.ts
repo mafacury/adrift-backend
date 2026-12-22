@@ -51,6 +51,7 @@
 import nodemailer, { type Transporter } from 'nodemailer';
 import { promises as dns } from 'node:dns';
 import { tr } from './i18n.js';
+import { LINK_DOACAO, temDoacao } from './doacao.js';
 
 const RESEND_URL = 'https://api.resend.com/emails';
 
@@ -612,6 +613,12 @@ export function emailDoDiario(d: {
   const botao = tr(lang, 'Ler no Adrift');
   const regra = tr(lang, 'O diário chega no máximo uma vez por semana, e só quando há novidade.');
   const sair = tr(lang, 'Não quero mais receber o diário');
+  // O café (21/12/2026): as doações são a única renda do Adrift. Uma linha,
+  // no fim, depois das novidades — o diário é da pessoa, não do pedido.
+  const cafe = temDoacao()
+    ? tr(lang, 'O Adrift não tem anúncio e vive só de doações. Se o diário fez você sorrir, pague um café para quem mantém o mar aberto.')
+    : '';
+  const cafeLink = tr(lang, 'Me paga um café?');
 
   const paragrafos = [
     abertura,
@@ -622,6 +629,10 @@ export function emailDoDiario(d: {
         `&ldquo;${escaparHtml(trechoTexto).replace(/\n/g, '<br>')}&rdquo;</em>`,
     ] : []),
     ...(esperando ? [`<strong>${escaparHtml(esperando)}</strong>`] : []),
+    ...(cafe ? [
+      `<span style="font-size:13px;color:#6B7F94">☕ ${escaparHtml(cafe)} ` +
+        `<a href="${LINK_DOACAO}" style="color:#8B5A2B;font-weight:bold">${escaparHtml(cafeLink)}</a></span>`,
+    ] : []),
   ];
 
   const html = moldar({
@@ -638,6 +649,7 @@ export function emailDoDiario(d: {
     ...(d.trecho ? [trechoIntro, `"${trechoTexto}"`, ''] : []),
     ...(esperando ? [esperando, ''] : []),
     `${botao}: ${APP_URL}/map`, '',
+    ...(cafe ? [`☕ ${cafe} ${cafeLink} ${LINK_DOACAO}`, ''] : []),
     regra,
     `${sair}: ${d.linkDeSaida}`,
   ].join('\n') + rodapeTexto(lang);
