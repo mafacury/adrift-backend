@@ -619,6 +619,7 @@ export async function adminRoutes(app: FastifyInstance) {
            (SELECT COUNT(*)::int FROM reports WHERE message_id = bm.id) AS report_count,
            ${E_HUMANO}  AS e_humano,
            ${A_MODERAR} AS a_moderar,
+           (u.role = 'admin') AS e_admin,
            bm.revisao, bm.revisada_em
          FROM boat_messages bm
          JOIN boats b ON b.id = bm.boat_id
